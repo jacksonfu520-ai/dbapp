@@ -514,6 +514,17 @@ export async function mapSessionEvents(
 			if (!info) {
 				continue;
 			}
+			if (isTaskCompleteTool(info.toolName)) {
+				const summary = getTaskCompleteSummary(info.parameters, completion?.error?.message ?? completion?.result?.content);
+				if (summary) {
+					builder.responseParts.push({
+						kind: ResponsePartKind.Markdown,
+						id: generateUuid(),
+						content: summary,
+					});
+				}
+				continue;
+			}
 			builder.responseParts.push(makeCompletedToolCallPart(
 				completion ?? { toolCallId: request.toolCallId, success: true },
 				info,
