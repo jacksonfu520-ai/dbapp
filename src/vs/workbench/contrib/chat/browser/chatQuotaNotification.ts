@@ -3,11 +3,18 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
 import { safeIntl } from '../../../../base/common/date.js';
+import { createMarkdownCommandLink, MarkdownString } from '../../../../base/common/htmlContent.js';
+import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
+import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
+import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
 import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
-import { IStorageService, StorageScope } from '../../../../platform/storage/common/storage.js';
+import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
+import { IOpenerService } from '../../../../platform/opener/common/opener.js';
+import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
+import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
+import { IWorkbenchAssignmentService } from '../../../services/assignment/common/assignmentService.js';
 import { IWorkbenchContribution } from '../../../common/contributions.js';
 import { ChatEntitlement, IChatEntitlementService, IQuotaSnapshot, IRateLimitSnapshot } from '../../../services/chat/common/chatEntitlementService.js';
 import { isSelectedModelCopilot, SELECTED_MODEL_STORAGE_KEY_PREFIX } from '../common/chatSelectedModel.js';
@@ -15,11 +22,74 @@ import { ILanguageModelsService } from '../common/languageModels.js';
 import { ChatInputNotificationSeverity, IChatInputNotification, IChatInputNotificationService } from './widget/input/chatInputNotificationService.js';
 
 const QUOTA_NOTIFICATION_ID = 'copilot.quotaStatus';
-const THRESHOLDS = [50, 75, 90, 95];
+const BILLING_PERIOD_DAYS = 30;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const TRAJECTORY_TREATMENT = 'chatQuotaTrajectoryNudge';
+const TRAJECTORY_SHOWN_STORAGE_KEY = 'chat.quotaTrajectory.shownPeriod';
+const CREDIT_EFFICIENCY_LEARN_MORE_URL = 'https://aka.ms/token-usage-tips';
+const CREDIT_EFFICIENCY_LEARN_MORE_COMMAND_ID = 'workbench.action.chat.learnMoreAboutCreditUsage';
+
+type QuotaTrajectoryNotificationLevel = {
+	readonly kind: 'trajectory';
+	readonly dailyUsageThreshold: number;
+	readonly minimumPercentUsed: number;
+	readonly maximumPercentUsed: number;
+};
+
+type QuotaApproachingNotificationLevel = {
+	readonly kind: 'approaching';
+	readonly percentUsed: number;
+};
+
+type QuotaNotificationLevel = QuotaTrajectoryNotificationLevel | QuotaApproachingNotificationLevel;
+
+const QUOTA_NOTIFICATION_LEVELS: readonly QuotaNotificationLevel[] = [
+	{ kind: 'trajectory', dailyUsageThreshold: 4.5, minimumPercentUsed: 10, maximumPercentUsed: 35 },
+	{ kind: 'approaching', percentUsed: 95 },
+	{ kind: 'approaching', percentUsed: 90 },
+	{ kind: 'approaching', percentUsed: 75 },
+	{ kind: 'approaching', percentUsed: 50 },
+];
+
+const enum QuotaNotificationKind {
+	None,
+	Trajectory,
+}
+
+type QuotaApproachingWarning = {
+	readonly kind: 'approaching';
+	readonly level: QuotaApproachingNotificationLevel;
+	readonly percentUsed: number;
+};
+
+type QuotaTrajectoryWarning = {
+	readonly kind: 'trajectory';
+	readonly level: QuotaTrajectoryNotificationLevel;
+	readonly averageDailyUsage: number;
+	readonly percentUsed: number;
+};
+
+type QuotaWarning = QuotaApproachingWarning | QuotaTrajectoryWarning;
+
+type ChatQuotaTrajectoryNudgeEvent = {
+	severity: 'info';
+	entitlement: string;
+	averageDailyUsage: number;
+	percentUsed: number;
+};
+
+type ChatQuotaTrajectoryNudgeClassification = {
+	owner: 'rfeltis';
+	comment: 'Tracks when the chat quota trajectory nudge is shown, closed, and when users click its learn more link.';
+	severity: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The severity of the quota trajectory nudge.' };
+	entitlement: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The user entitlement when the quota trajectory nudge event was logged.' };
+	averageDailyUsage: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The average daily monthly quota usage percentage that caused the nudge.' };
+	percentUsed: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The monthly quota percentage used when the quota trajectory nudge event was logged.' };
+};
 
 /**
  * Core-side workbench contribution that shows chat input notifications for
- * quota exhaustion and quota-approaching thresholds.
+ * quota exhaustion and quota-related warning levels.
  *
  * Listens to `IChatEntitlementService` quota change events and determines
  * whether a new threshold has been crossed, then shows the highest-priority
@@ -45,6 +115,11 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 	private _prevAdditionalUsageEnabled: boolean | undefined;
 	private _prevSessionPercentUsed: number | undefined;
 	private _prevWeeklyPercentUsed: number | undefined;
+	private _trajectoryNudgeEnabled = false;
+	private _trajectoryTreatmentInitialized = false;
+	private _activeQuotaNotificationKind = QuotaNotificationKind.None;
+	private _lastLoggedTrajectoryShownSignature: string | undefined;
+	private _activeTrajectoryWarning: QuotaTrajectoryWarning | undefined;
 
 	constructor(
 		@IChatEntitlementService private readonly _chatEntitlementService: IChatEntitlementService,
@@ -52,12 +127,29 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 		@IContextKeyService private readonly _contextKeyService: IContextKeyService,
 		@ILanguageModelsService private readonly _languageModelsService: ILanguageModelsService,
 		@IStorageService private readonly _storageService: IStorageService,
+		@IWorkbenchAssignmentService private readonly _assignmentService: IWorkbenchAssignmentService,
+		@ITelemetryService private readonly _telemetryService: ITelemetryService,
 	) {
 		super();
 
 		this._register(this._chatEntitlementService.onDidChangeQuotaRemaining(() => this._update()));
 		this._register(this._chatEntitlementService.onDidChangeQuotaExceeded(() => this._update()));
 		this._register(this._chatEntitlementService.onDidChangeEntitlement(() => this._update()));
+		this._register(this._assignmentService.onDidRefetchAssignments(() => { void this._updateTrajectoryTreatment(); }));
+		this._register(this._chatInputNotificationService.onDidDismiss(id => {
+			if (id !== QUOTA_NOTIFICATION_ID) {
+				return;
+			}
+			if (this._activeQuotaNotificationKind === QuotaNotificationKind.Trajectory) {
+				if (this._activeTrajectoryWarning) {
+					this._logQuotaTrajectoryNudgeClosed(this._activeTrajectoryWarning);
+				}
+				this._storeTrajectoryShown();
+			}
+			this._activeQuotaNotificationKind = QuotaNotificationKind.None;
+			this._activeTrajectoryWarning = undefined;
+		}));
+		this._register(CommandsRegistry.registerCommand(CREDIT_EFFICIENCY_LEARN_MORE_COMMAND_ID, (accessor: ServicesAccessor) => this._handleCreditEfficiencyLearnMoreCommand(accessor)));
 
 		// Re-evaluate when the selected model changes (e.g. switching between Copilot and BYOK).
 		// The chatModelId context key is widget-scoped and may not bubble to the global
@@ -69,7 +161,19 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 			}
 		}));
 
-		// Check initial state in case quota is already exhausted at startup
+		void this._updateTrajectoryTreatment();
+		this._update();
+	}
+
+	private async _updateTrajectoryTreatment(): Promise<void> {
+		const trajectoryTreatment = await this._assignmentService.getTreatment<string>(TRAJECTORY_TREATMENT);
+		const trajectoryEnabled = trajectoryTreatment === 'enabled';
+		const wasInitialized = this._trajectoryTreatmentInitialized;
+		this._trajectoryTreatmentInitialized = true;
+		if (wasInitialized && this._trajectoryNudgeEnabled === trajectoryEnabled) {
+			return;
+		}
+		this._trajectoryNudgeEnabled = trajectoryEnabled;
 		this._update();
 	}
 
@@ -146,11 +250,22 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 			return;
 		}
 
-		// Priority 2: Quota approaching threshold
+		// Nothing new to show — only hide if the exhausted notification is
+		// active and the quota is no longer exhausted (state-driven).
+		if (this._showingExhausted && !this._isQuotaUsedUp()) {
+			this._hideNotification();
+		}
+
+		if (!this._trajectoryTreatmentInitialized) {
+			this._captureNotificationBaselines();
+			return;
+		}
+
+		// Priority 2: Quota warning levels
 		if (isQuotaNotificationEligible) {
 			const quotaWarning = this._computeQuotaWarning();
 			if (quotaWarning) {
-				this._showQuotaApproachingWarning(quotaWarning);
+				this._showQuotaWarning(quotaWarning);
 				return;
 			}
 		}
@@ -162,50 +277,177 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 			return;
 		}
 
-		// Nothing new to show — only hide if the exhausted notification is
-		// active and the quota is no longer exhausted (state-driven).
-		if (this._showingExhausted && !this._isQuotaUsedUp()) {
-			this._hideNotification();
-		}
+		this._captureNotificationBaselines();
 	}
 
-	// --- Threshold crossing detection ----------------------------------------
+	// --- Quota warning levels -----------------------------------------------
 
-	private _computeQuotaWarning(): { percentUsed: number } | undefined {
+	private _captureNotificationBaselines(): void {
+		const snapshot = this._getRelevantSnapshot();
+		this._prevQuotaPercentUsed = !snapshot || snapshot.unlimited ? undefined : 100 - snapshot.percentRemaining;
+		this._prevSessionPercentUsed = this._getRateLimitPercentUsed(this._chatEntitlementService.quotas.sessionRateLimit);
+		this._prevWeeklyPercentUsed = this._getRateLimitPercentUsed(this._chatEntitlementService.quotas.weeklyRateLimit);
+	}
+
+	private _getRateLimitPercentUsed(snapshot: IRateLimitSnapshot | undefined): number | undefined {
+		if (!snapshot || snapshot.unlimited) {
+			return undefined;
+		}
+		return 100 - snapshot.percentRemaining;
+	}
+
+	private _computeQuotaWarning(): QuotaWarning | undefined {
 		const snapshot = this._getRelevantSnapshot();
 		if (!snapshot || snapshot.unlimited) {
 			this._prevQuotaPercentUsed = undefined;
 			return undefined;
 		}
+
 		const percentUsed = 100 - snapshot.percentRemaining;
-		const crossed = this._findCrossedThreshold(percentUsed, this._prevQuotaPercentUsed);
+		const warning = this._findQuotaWarning(percentUsed);
 		this._prevQuotaPercentUsed = percentUsed;
-		if (crossed !== undefined) {
-			return { percentUsed: Math.floor(percentUsed) };
+		return warning;
+	}
+
+	private _findQuotaWarning(percentUsed: number): QuotaWarning | undefined {
+		for (const level of QUOTA_NOTIFICATION_LEVELS) {
+			if (level.kind === 'trajectory') {
+				const warning = this._computeQuotaTrajectoryWarning(level, percentUsed);
+				if (warning) {
+					return warning;
+				}
+			} else if (this._hasCrossedThresholdLevel(level, percentUsed, this._prevQuotaPercentUsed)) {
+				return { kind: 'approaching', level, percentUsed: Math.floor(percentUsed) };
+			}
 		}
 		return undefined;
+	}
+
+	private _computeQuotaTrajectoryWarning(level: QuotaTrajectoryNotificationLevel, percentUsed: number): QuotaTrajectoryWarning | undefined {
+		if (!this._trajectoryNudgeEnabled || !this._isTrajectoryEligibleEntitlement() || this._isTrajectoryShownInCurrentPeriod()) {
+			return undefined;
+		}
+
+		const resetDate = this._chatEntitlementService.quotas.resetDate;
+		if (!resetDate) {
+			return undefined;
+		}
+
+		const resetTime = new Date(resetDate).getTime();
+		if (!Number.isFinite(resetTime)) {
+			return undefined;
+		}
+
+		const periodStartTime = resetTime - (BILLING_PERIOD_DAYS * MS_PER_DAY);
+		const elapsedDays = Math.max(0, (Date.now() - periodStartTime) / MS_PER_DAY);
+		if (elapsedDays <= 0) {
+			return undefined;
+		}
+
+		if (percentUsed <= 0 || percentUsed < level.minimumPercentUsed || percentUsed > level.maximumPercentUsed) {
+			return undefined;
+		}
+
+		const averageDailyUsage = percentUsed / elapsedDays;
+		if (averageDailyUsage >= level.dailyUsageThreshold) {
+			return { kind: 'trajectory', level, averageDailyUsage, percentUsed };
+		}
+		return undefined;
+	}
+
+	private _showQuotaWarning(warning: QuotaWarning): void {
+		if (warning.kind === 'trajectory') {
+			this._showQuotaTrajectoryWarning(warning);
+		} else {
+			this._showQuotaApproachingWarning(warning);
+		}
+	}
+
+	private _showQuotaTrajectoryWarning(warning: QuotaTrajectoryWarning): void {
+		this._showingExhausted = false;
+		this._activeQuotaNotificationKind = QuotaNotificationKind.Trajectory;
+		this._activeTrajectoryWarning = warning;
+		this._logQuotaTrajectoryNudgeShown(warning);
+		this._storeTrajectoryShown();
+		const learnMoreLink = createMarkdownCommandLink({
+			text: localize('quota.trajectory.learnMore', "Learn more about managing credits"),
+			id: CREDIT_EFFICIENCY_LEARN_MORE_COMMAND_ID,
+			tooltip: localize('quota.trajectory.learnMoreTooltip', "Learn more about managing credits"),
+		});
+
+		this._setNotification({
+			id: QUOTA_NOTIFICATION_ID,
+			severity: ChatInputNotificationSeverity.Info,
+			message: new MarkdownString(localize({ key: 'quota.trajectory.message', comment: ['{Locked="]({0})"}'] }, "Based on recent usage, your monthly allowance may run out before it resets. {0}", learnMoreLink), { isTrusted: { enabledCommands: [CREDIT_EFFICIENCY_LEARN_MORE_COMMAND_ID] } }),
+			description: undefined,
+			actions: [],
+			dismissible: true,
+			autoDismissOnMessage: false,
+		});
+	}
+
+	private async _handleCreditEfficiencyLearnMoreCommand(accessor: ServicesAccessor): Promise<void> {
+		if (this._activeQuotaNotificationKind === QuotaNotificationKind.Trajectory && this._activeTrajectoryWarning) {
+			this._handleQuotaTrajectoryNudgeLinkClicked(this._activeTrajectoryWarning);
+		}
+		await accessor.get(IOpenerService).open(URI.parse(CREDIT_EFFICIENCY_LEARN_MORE_URL));
+	}
+
+	private _handleQuotaTrajectoryNudgeLinkClicked(warning: QuotaTrajectoryWarning): void {
+		this._logQuotaTrajectoryNudgeLinkClicked(warning);
+		this._storeTrajectoryShown();
+		queueMicrotask(() => this._hideNotification());
+	}
+
+	private _logQuotaTrajectoryNudgeShown(warning: QuotaTrajectoryWarning): void {
+		const resetPeriod = this._getTrajectoryPeriodKey();
+		const signature = resetPeriod ?? 'unknown';
+		if (signature === this._lastLoggedTrajectoryShownSignature) {
+			return;
+		}
+		this._lastLoggedTrajectoryShownSignature = signature;
+		this._telemetryService.publicLog2<ChatQuotaTrajectoryNudgeEvent, ChatQuotaTrajectoryNudgeClassification>('chatQuotaTrajectoryNudgeShown', this._getQuotaTrajectoryNudgeTelemetryData(warning));
+	}
+
+	private _logQuotaTrajectoryNudgeClosed(warning: QuotaTrajectoryWarning): void {
+		this._telemetryService.publicLog2<ChatQuotaTrajectoryNudgeEvent, ChatQuotaTrajectoryNudgeClassification>('chatQuotaTrajectoryNudgeClosed', this._getQuotaTrajectoryNudgeTelemetryData(warning));
+	}
+
+	private _logQuotaTrajectoryNudgeLinkClicked(warning: QuotaTrajectoryWarning): void {
+		this._telemetryService.publicLog2<ChatQuotaTrajectoryNudgeEvent, ChatQuotaTrajectoryNudgeClassification>('chatQuotaTrajectoryNudgeLinkClicked', this._getQuotaTrajectoryNudgeTelemetryData(warning));
+	}
+
+	private _getQuotaTrajectoryNudgeTelemetryData(warning: QuotaTrajectoryWarning): ChatQuotaTrajectoryNudgeEvent {
+		return {
+			severity: 'info',
+			entitlement: ChatEntitlement[this._chatEntitlementService.entitlement],
+			averageDailyUsage: Math.round(warning.averageDailyUsage * 100) / 100,
+			percentUsed: Math.round(warning.percentUsed * 100) / 100,
+		};
 	}
 
 	/**
 	 * Returns the highest threshold that was newly crossed, or `undefined`.
 	 */
-	private _findCrossedThreshold(current: number, previous: number | undefined): number | undefined {
-		if (previous === undefined) {
-			return undefined;
-		}
-		for (let i = THRESHOLDS.length - 1; i >= 0; i--) {
-			const threshold = THRESHOLDS[i];
-			if (previous < threshold && current >= threshold) {
-				return threshold;
+	private _findCrossedThresholdLevel(current: number, previous: number | undefined): QuotaApproachingNotificationLevel | undefined {
+		for (const level of QUOTA_NOTIFICATION_LEVELS) {
+			if (level.kind === 'approaching' && this._hasCrossedThresholdLevel(level, current, previous)) {
+				return level;
 			}
 		}
 		return undefined;
+	}
+
+	private _hasCrossedThresholdLevel(level: QuotaApproachingNotificationLevel, current: number, previous: number | undefined): boolean {
+		return previous !== undefined && previous < level.percentUsed && current >= level.percentUsed;
 	}
 
 	// --- Quota exhausted ---------------------------------------------------
 
 	private _showExhaustedNotification(): void {
 		this._showingExhausted = true;
+		this._activeQuotaNotificationKind = QuotaNotificationKind.None;
+		this._activeTrajectoryWarning = undefined;
 
 		const entitlement = this._chatEntitlementService.entitlement;
 		const quotas = this._chatEntitlementService.quotas;
@@ -246,6 +488,8 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 
 	private _showOverageActivationNotification(): void {
 		this._showingExhausted = true;
+		this._activeQuotaNotificationKind = QuotaNotificationKind.None;
+		this._activeTrajectoryWarning = undefined;
 
 		this._setNotification({
 			id: QUOTA_NOTIFICATION_ID,
@@ -260,8 +504,10 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 
 	// --- Quota approaching --------------------------------------------------
 
-	private _showQuotaApproachingWarning(warning: { percentUsed: number }): void {
+	private _showQuotaApproachingWarning(warning: QuotaApproachingWarning): void {
 		this._showingExhausted = false;
+		this._activeQuotaNotificationKind = QuotaNotificationKind.None;
+		this._activeTrajectoryWarning = undefined;
 
 		const entitlement = this._chatEntitlementService.entitlement;
 		const quotas = this._chatEntitlementService.quotas;
@@ -322,7 +568,7 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 			return { newPrev: undefined };
 		}
 		const percentUsed = 100 - snapshot.percentRemaining;
-		const crossed = this._findCrossedThreshold(percentUsed, prevPercentUsed);
+		const crossed = this._findCrossedThresholdLevel(percentUsed, prevPercentUsed);
 		return {
 			newPrev: percentUsed,
 			warning: crossed !== undefined
@@ -333,6 +579,8 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 
 	private _showRateLimitWarning(warning: { percentUsed: number; type: 'session' | 'weekly'; resetDate: string | undefined }): void {
 		this._showingExhausted = false;
+		this._activeQuotaNotificationKind = QuotaNotificationKind.None;
+		this._activeTrajectoryWarning = undefined;
 
 		const message = warning.type === 'session'
 			? localize('rateLimit.session', "You've used {0}% of your session rate limit.", warning.percentUsed)
@@ -368,6 +616,11 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 		return entitlement === ChatEntitlement.Business || entitlement === ChatEntitlement.Enterprise;
 	}
 
+	private _isTrajectoryEligibleEntitlement(): boolean {
+		const entitlement = this._chatEntitlementService.entitlement;
+		return entitlement === ChatEntitlement.Pro || entitlement === ChatEntitlement.ProPlus || entitlement === ChatEntitlement.Max;
+	}
+
 	private _isManagedPlanBlocked(): boolean {
 		const snapshot = this._chatEntitlementService.quotas.premiumChat;
 		return !!snapshot && snapshot.hasQuota === false;
@@ -375,6 +628,8 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 
 	private _showManagedPlanBlockedNotification(): void {
 		this._showingExhausted = true;
+		this._activeQuotaNotificationKind = QuotaNotificationKind.None;
+		this._activeTrajectoryWarning = undefined;
 
 		this._setNotification({
 			id: QUOTA_NOTIFICATION_ID,
@@ -397,12 +652,39 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 		).value.format(resetDate);
 	}
 
+	private _getTrajectoryPeriodKey(): string | undefined {
+		const resetDate = this._chatEntitlementService.quotas.resetDate;
+		if (!resetDate) {
+			return undefined;
+		}
+		const date = new Date(resetDate);
+		if (!Number.isFinite(date.getTime())) {
+			return undefined;
+		}
+		return `${date.getUTCFullYear()}-${date.getUTCMonth() + 1}`;
+	}
+
+	private _isTrajectoryShownInCurrentPeriod(): boolean {
+		const periodKey = this._getTrajectoryPeriodKey();
+		return !!periodKey && this._storageService.get(TRAJECTORY_SHOWN_STORAGE_KEY, StorageScope.APPLICATION) === periodKey;
+	}
+
+	private _storeTrajectoryShown(): void {
+		const periodKey = this._getTrajectoryPeriodKey();
+		if (periodKey) {
+			this._storageService.store(TRAJECTORY_SHOWN_STORAGE_KEY, periodKey, StorageScope.APPLICATION, StorageTarget.USER);
+		}
+	}
+
 	private _setNotification(notification: IChatInputNotification): void {
 		this._chatInputNotificationService.setNotification(notification);
 	}
 
 	private _hideNotification(): void {
 		this._showingExhausted = false;
+		this._activeQuotaNotificationKind = QuotaNotificationKind.None;
+		this._activeTrajectoryWarning = undefined;
 		this._chatInputNotificationService.deleteNotification(QUOTA_NOTIFICATION_ID);
 	}
+
 }
