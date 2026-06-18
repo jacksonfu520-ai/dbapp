@@ -17,12 +17,13 @@ import { ContextKeyExpr } from '../../../../../platform/contextkey/common/contex
 import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
 import { KeybindingWeight } from '../../../../../platform/keybinding/common/keybindingsRegistry.js';
 import { ITelemetryService } from '../../../../../platform/telemetry/common/telemetry.js';
-import { ChatContextKeys } from '../../common/actions/chatContextKeys.js';
+import { ChatContextKeyExprs, ChatContextKeys } from '../../common/actions/chatContextKeys.js';
 import { ConfirmedReason, IChatToolInvocation, ToolConfirmKind } from '../../common/chatService/chatService.js';
 import { isResponseVM } from '../../common/model/chatViewModel.js';
 import { ChatModeKind } from '../../common/constants.js';
 import { IChatWidget, IChatWidgetService } from '../chat.js';
 import { ToolsScope } from '../widget/input/chatSelectedTools.js';
+import { isAgentHostBackendProvidedTool } from '../../common/tools/chatToolSelectionState.js';
 import { CHAT_CATEGORY } from './chatActions.js';
 import { showToolsPicker } from './chatToolPicker.js';
 
@@ -129,7 +130,10 @@ export class ConfigureToolsAction extends Action2 {
 			menu: [{
 				when: ContextKeyExpr.and(
 					ChatContextKeys.chatModeKind.isEqualTo(ChatModeKind.Agent),
-					ChatContextKeys.lockedToCodingAgent.negate(),
+					ContextKeyExpr.or(
+						ChatContextKeys.lockedToCodingAgent.negate(),
+						ChatContextKeyExprs.isAgentHostSession,
+					),
 				),
 				id: MenuId.ChatInput,
 				group: 'navigation',
@@ -175,6 +179,10 @@ export class ConfigureToolsAction extends Action2 {
 				placeholder = localize('chat.tools.placeholder.global', "Select tools that are available to chat.");
 				description = localize('chat.tools.description.global', "The selected tools will be applied globally for all chat sessions that use the default agent.");
 				break;
+			case ToolsScope.AgentHost:
+				placeholder = localize('chat.tools.placeholder.agentHost', "Select tools that are available to agent sessions.");
+				description = localize('chat.tools.description.agentHost', "The selected tools will be applied to all agent sessions.");
+				break;
 
 		}
 
@@ -188,7 +196,9 @@ export class ConfigureToolsAction extends Action2 {
 		});
 
 		try {
-			const result = await instaService.invokeFunction(showToolsPicker, placeholder, source, description, () => entriesMap.get(), widget.input.selectedLanguageModel.get()?.metadata, cts.token);
+			// Agent-host sessions hide tools the backend already provides natively — also as tool-set members.
+			const excludeTool = entriesScope === ToolsScope.AgentHost ? isAgentHostBackendProvidedTool : undefined;
+			const result = await instaService.invokeFunction(showToolsPicker, placeholder, source, description, () => entriesMap.get(), widget.input.selectedLanguageModel.get()?.metadata, cts.token, excludeTool);
 			if (result) {
 				widget.input.selectedToolsModel.set(result, false);
 			}
