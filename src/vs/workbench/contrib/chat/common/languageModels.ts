@@ -211,6 +211,12 @@ export interface ILanguageModelChatMetadata {
 	readonly family: string;
 	readonly maxInputTokens: number;
 	readonly maxOutputTokens: number;
+	/**
+	 * Maximum input tokens when the model's long-context tier is selected (see the
+	 * `'tokens'` group in {@link configurationSchema}). Falls back to
+	 * {@link maxInputTokens} for the default tier.
+	 */
+	readonly longContextMaxInputTokens?: number;
 
 	readonly isDefaultForLocation: { [K in ChatAgentLocation]?: boolean };
 	readonly isUserSelectable?: boolean;

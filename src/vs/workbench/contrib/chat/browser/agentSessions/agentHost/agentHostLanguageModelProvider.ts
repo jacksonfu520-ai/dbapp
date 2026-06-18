@@ -74,6 +74,7 @@ export class AgentHostLanguageModelProvider extends Disposable implements ILangu
 						family: m.id,
 						maxInputTokens: m.maxContextWindow ?? 0,
 						maxOutputTokens: 0,
+						longContextMaxInputTokens: m.maxLongContextWindow,
 						isDefaultForLocation: {},
 						isUserSelectable: true,
 						pricing: multiplierNumeric !== undefined ? `${multiplierNumeric}x` : undefined,

@@ -741,6 +741,23 @@ export class CopilotAgent extends Disposable implements IAgent {
 	}
 
 	/**
+	 * The model's long-context window size in tokens, surfaced as model metadata
+	 * (sibling of `maxContextWindow`) so the context-usage widget can reflect a
+	 * `long_context` tier selection. Mirrors the gating in
+	 * {@link _createContextTierConfigSchemaProperty}: returns `undefined` when the
+	 * model has no distinct long-context tier.
+	 */
+	private _getLongContextWindow(billing: ModelInfo['billing'] | undefined): number | undefined {
+		const tokenPrices = (billing as ICopilotModelBilling | undefined)?.tokenPrices;
+		const defaultMax = tokenPrices?.contextMax;
+		const longContextMax = tokenPrices?.longContext?.contextMax;
+		if (!defaultMax || !longContextMax || defaultMax >= longContextMax) {
+			return undefined;
+		}
+		return longContextMax;
+	}
+
+	/**
 	 * Builds the open `_meta` pricing bag for a model from its billing info so the chat model picker can render its
 	 * cost hover. Cost values are credits per 1M tokens.
 	 *
@@ -942,6 +959,7 @@ export class CopilotAgent extends Disposable implements IAgent {
 			// Synthetic SDK entries like `auto` ship with `capabilities: {}` and
 			// no fixed context window — surface them with maxContextWindow undefined.
 			maxContextWindow: m.capabilities?.limits?.max_context_window_tokens,
+			maxLongContextWindow: this._getLongContextWindow(m.billing),
 			supportsVision: !!m.capabilities?.supports?.vision,
 			configSchema: this._createModelConfigSchema(m),
 			policyState: m.policy?.state as PolicyState | undefined,
